@@ -375,9 +375,69 @@ def strip_year_suffix(text: str) -> str:
     return re.sub(r"\s*\(\d{4}\)\s*$", "", clean_spaces(text)).strip()
 
 
+# KHInsider often appends release/platform metadata to album names, e.g.
+#   Pro Pinball - Big Race USA (PS1, Windows) (gamerip) (1998)
+# Keep this list intentionally conservative so legitimate title parentheses are preserved.
+KHINSIDER_PLATFORM_TAGS = {
+    "3do", "3ds", "amiga", "amiga cd32", "android", "arcade", "atari 2600",
+    "atari 5200", "atari 7800", "atari jaguar", "atari lynx", "c64",
+    "commodore 64", "dreamcast", "ds", "fds", "fm towns", "game boy",
+    "game boy advance", "game boy color", "game gear", "gamecube", "gba",
+    "gbc", "genesis", "ios", "linux", "mac", "macos", "mega cd",
+    "mega drive", "ms-dos", "n64", "neo geo", "nes", "ngc", "pc",
+    "pc-98", "pc engine", "ps1", "ps2", "ps3", "ps4", "ps5", "psp",
+    "ps vita", "psx", "saturn", "sega cd", "snes", "switch",
+    "turbografx-16", "vita", "wii", "wii u", "windows", "wonderswan",
+    "xbox", "xbox 360", "xbox one", "xbox series x", "xbox series x/s",
+}
+
+KHINSIDER_RELEASE_TAGS = {
+    "gamerip", "game rip", "rip", "ost", "soundtrack", "original soundtrack",
+    "official soundtrack", "original game soundtrack", "flac", "mp3", "aac",
+    "ogg", "wav", "lossless", "remaster", "remastered",
+}
+
+
+def is_khinsider_metadata_group(value: str) -> bool:
+    """Return True only for parenthetical/bracketed groups that look like site metadata."""
+    value = clean_spaces(value).strip().lower()
+    if not value:
+        return False
+
+    if re.fullmatch(r"(?:19|20)\d{2}", value):
+        return True
+
+    if value in KHINSIDER_RELEASE_TAGS:
+        return True
+
+    if re.fullmatch(r"(?:full\s+)?game\s*[- ]?rip", value, flags=re.I):
+        return True
+
+    # Platform groups are frequently comma/slash/plus separated: "PS1, Windows".
+    parts = [
+        clean_spaces(part).lower()
+        for part in re.split(r"\s*(?:,|/|\+|&|\band\b)\s*", value, flags=re.I)
+        if clean_spaces(part)
+    ]
+    return bool(parts) and all(part in KHINSIDER_PLATFORM_TAGS for part in parts)
+
+
+def strip_khinsider_metadata_suffixes(text: str) -> str:
+    """Strip trailing KHInsider release metadata without removing arbitrary title parentheses."""
+    name = clean_spaces(text)
+
+    while True:
+        match = re.search(r"\s*[\(\[]([^()\[\]]+)[\)\]]\s*$", name)
+        if not match or not is_khinsider_metadata_group(match.group(1)):
+            break
+        name = name[: match.start()].rstrip()
+
+    return name.strip(" -–—:")
+
+
 def infer_game_name(album_name: str) -> str:
     """Best-effort conversion from KHInsider album title to the underlying game name."""
-    name = strip_year_suffix(album_name)
+    name = strip_khinsider_metadata_suffixes(album_name)
 
     patterns = [
         r"\s*[-–—:]\s*(?:the\s+)?original\s+(?:game\s+)?soundtrack\s*$",
@@ -395,8 +455,11 @@ def infer_game_name(album_name: str) -> str:
         previous = name
         for pattern in patterns:
             name = re.sub(pattern, "", name, flags=re.I).strip(" -–—:")
+        # Soundtrack wording may sit before platform/rip tags, so run metadata
+        # cleanup again each pass after stripping textual soundtrack suffixes.
+        name = strip_khinsider_metadata_suffixes(name)
 
-    return name or strip_year_suffix(album_name)
+    return name or strip_khinsider_metadata_suffixes(album_name)
 
 
 def normalize_image_url(value: str, base_url: str) -> str | None:
@@ -881,17 +944,55 @@ def main() -> None:
     album_url = parent_album_url(resolved_track_url)
 
     print("Fetching KHInsider album page.")
-    album_html, resolved_album_url = fetch_html(session, album_url, referer=resolved_track_url)
-    album_page = parse_page(album_html)
-    album_name = album_heading(album_page, fallback=track_album_name)
+    resolved_album_url = album_url
+    album_html = ""
+    album_page = None
 
-    # Prefer the album track list when it contains a title for this exact URL.
-    # This fixes older pages whose individual track page has a blank Song name.
-    album_track_name = track_name_from_album_page(
-        album_page, resolved_album_url, resolved_track_url
-    )
-    if album_track_name:
-        track_name = album_track_name
+    album_fetch_error = None
+    fetch_attempts = [
+        (session, resolved_track_url, "with track-page referer"),
+        (session, None, "without referer"),
+        (make_session(), None, "with a fresh session"),
+    ]
+
+    for fetch_session, referer, label in fetch_attempts:
+        try:
+            album_html, resolved_album_url = fetch_html(
+                fetch_session, album_url, referer=referer
+            )
+            album_page = parse_page(album_html)
+            if fetch_session is not session:
+                session = fetch_session
+            break
+        except requests.HTTPError as error:
+            album_fetch_error = error
+            status = error.response.status_code if error.response is not None else "unknown"
+            print(f"Album-page fetch failed ({label}, HTTP {status}); trying fallback.")
+        except requests.RequestException as error:
+            album_fetch_error = error
+            print(f"Album-page fetch failed ({label}: {error}); trying fallback.")
+
+    if album_page is not None:
+        album_name = album_heading(album_page, fallback=track_album_name)
+
+        # Prefer the album track list when it contains a title for this exact URL.
+        # This fixes older pages whose individual track page has a blank Song name.
+        album_track_name = track_name_from_album_page(
+            album_page, resolved_album_url, resolved_track_url
+        )
+        if album_track_name:
+            track_name = album_track_name
+    else:
+        # Individual KHInsider track pages normally contain both Song name and Album name.
+        # The album-page request is useful for correcting old blank-title pages and finding
+        # cover art, but it should not make an otherwise valid single-track upload fail.
+        album_name = track_album_name or album_heading(track_page, fallback="KHInsider album")
+        print(
+            "Warning: KHInsider blocked the album page; continuing with metadata "
+            "from the individual track page."
+        )
+        if album_fetch_error:
+            print(f"Album-page error: {album_fetch_error}")
 
     game_name = clean_spaces(args.game_name) if args.game_name else infer_game_name(album_name)
     youtube_title = sanitize_youtube_title(f"{game_name} (OST) - {track_name}")
@@ -924,18 +1025,33 @@ def main() -> None:
             raise KhinsiderError(f"--cover-url did not produce a usable image: {detail}")
         print(f"Using supplied cover art ({detail}).")
     else:
-        print("Looking for KHInsider album cover art.")
-        candidates = cover_candidates(album_page, album_html, resolved_album_url, album_name)
+        if album_page is not None:
+            print("Looking for KHInsider album cover art.")
+            cover_source_page = album_page
+            cover_source_html = album_html
+            cover_referer = resolved_album_url
+        else:
+            print("Looking for cover art on the KHInsider track page.")
+            cover_source_page = track_page
+            cover_source_html = track_html
+            cover_referer = resolved_track_url
+
+        candidates = cover_candidates(
+            cover_source_page,
+            cover_source_html,
+            cover_referer,
+            album_name,
+        )
         cover_url, cover_error = try_automatic_cover(
             session,
             candidates,
             raw_cover_path,
-            resolved_album_url,
+            cover_referer,
         )
         if not cover_url:
             if cover_error:
                 print(cover_error)
-            cover_url = prompt_for_cover(session, raw_cover_path, referer=resolved_album_url)
+            cover_url = prompt_for_cover(session, raw_cover_path, referer=cover_referer)
 
     print(f"Cover URL: {cover_url}")
 
