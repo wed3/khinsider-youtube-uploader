@@ -92,8 +92,6 @@ python -m pip install -r requirements.txt
 
 The first upload walks through Google authorization and creates `token.json`.
 
-**Do not commit `client_secret.json` or `token.json`.** Both are excluded by `.gitignore`.
-
 ## Single Track
 
 Given a KHInsider track-page URL such as:
